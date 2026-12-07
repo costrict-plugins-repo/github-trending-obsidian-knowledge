@@ -1,0 +1,372 @@
+"""Streamable HTTP adapter for existing vault operations."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import mimetypes
+import os
+import secrets
+import sys
+import threading
+from functools import partial
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import quote
+
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, ToolAnnotations
+from pydantic import AnyUrl, BaseModel, Field
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
+from vault_preferences import load_preferences
+
+from lib.vault_index.cli import positive_int, resolve_vault
+from lib.vault_index.mcp_garden import register_garden_native_tools, register_garden_tools
+from lib.vault_index.mcp_index import (
+    IndexStatus,
+    IndexUpdate,
+    read_index_status,
+    refresh_index,
+    run_index_command,
+)
+from lib.vault_index.mcp_native import register_native_tools
+from lib.vault_index.models import ManagedSearchHit, ManagedSearchReport, SearchReport
+from lib.vault_index.native_vault import restricted_vault_path, run_vault_mutation
+from lib.vault_index.vault_files import ExpectedDigest, patch_vault_file, read_vault_file, write_vault_file
+from lib.vault_index.vault_listing import ListingReport, list_vault_files
+
+# NOTE: docs/MCP.md documents this raw-byte ceiling and client handoff limits.
+MAX_DOWNLOAD_BYTES = 6 * 1024 * 1024
+
+
+class DownloadMetadata(BaseModel):
+    filename: str
+    mime_type: str
+    size_bytes: int
+    sha256: str
+
+
+class DoctorReport(BaseModel):
+    passed: bool
+    report: str
+
+
+class ManagedWritePolicy(BaseModel):
+    ai_managed: tuple[str, ...]
+    ai_readonly_folders: tuple[str, ...]
+    ai_readonly_root_files: tuple[str, ...]
+
+    def check(self, relative: Path) -> None:
+        if not any(relative.is_relative_to(zone) for zone in self.ai_managed):
+            raise ValueError("outside managed vault zones")
+        if relative.as_posix() in self.ai_readonly_root_files or any(
+            relative.is_relative_to(folder) for folder in self.ai_readonly_folders
+        ):
+            raise ValueError("read-only vault path")
+
+
+class BearerAuth(BaseHTTPMiddleware):
+    """Optional private-server bearer authentication, independent of tunnel auth."""
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        super().__init__(app)
+        self.authorization = f"Bearer {token}".encode()
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        supplied = request.headers.get("authorization", "").encode()
+        if not secrets.compare_digest(supplied, self.authorization):
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        return await call_next(request)
+
+
+def _register_search_tools(server: FastMCP, vault: Path) -> None:
+    # Search, memory lookup and live diagnostics share one query slot per server.
+    search_lock = asyncio.Lock()
+
+    async def vault_search(
+        query: Annotated[str, Field(min_length=1)],
+        top_k: Annotated[int | None, Field(gt=0)] = None,
+        all_paths: bool = False,
+    ) -> SearchReport:
+        """Search indexed notes; all_paths bypasses the configured digest filter."""
+        command = [
+            sys.executable,
+            "-m",
+            "lib.vault_index.cli",
+            "search",
+            "--vault",
+            str(vault),
+            "--json",
+            # NOTE: docs/MCP.md's search contract keeps rebuilds outside query deadlines.
+        ]
+        if top_k is not None:
+            command.extend(["--top-k", str(top_k)])
+        if all_paths:
+            command.append("--all")
+        command.extend(["--", query])
+        async with search_lock:
+            stdout, _ = await run_index_command(command, "search")
+        report = SearchReport.model_validate(json.loads(stdout))
+        return report
+
+    server.add_tool(vault_search, annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    async def vault_managed_search(
+        query: Annotated[str, Field(min_length=1)],
+        top_k: Annotated[int | None, Field(gt=0)] = None,
+        all_paths: bool = False,
+    ) -> ManagedSearchReport:
+        """Search indexed notes within the same path scope as vault_managed_read."""
+        report = await vault_search(query, top_k, all_paths)
+        readable_hits = []
+        for hit in report.hits:
+            try:
+                path = restricted_vault_path(vault, hit.path)
+            except ValueError:
+                continue
+            readable_hits.append(ManagedSearchHit(path=path, score=hit.score, snippet=hit.snippet))
+        return ManagedSearchReport(mode=report.mode, hits=readable_hits)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    async def vault_remember(
+        memory: Annotated[str, Field(min_length=1)],
+        top_k: Annotated[int | None, Field(gt=0)] = None,
+        all_paths: bool = False,
+    ) -> SearchReport:
+        """Suggest scored candidate homes for a memory without saving it."""
+        return await vault_search(memory, top_k, all_paths)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    async def vault_search_doctor(
+        queries: list[str] | None = None,
+        top_k: Annotated[int, Field(gt=0)] = 3,
+        digest_only: bool = False,
+    ) -> DoctorReport:
+        """Run live known-hit searches without exposing host filesystem locations."""
+        command = [
+            sys.executable,
+            "-m",
+            "lib.vault_index.cli",
+            "doctor",
+            "--vault",
+            str(vault),
+            "--top-k",
+            str(top_k),
+            "--no-host-paths",
+        ]
+        command.extend(f"--query={query}" for query in queries or ())
+        if digest_only:
+            command.append("--digest-only")
+        async with search_lock:
+            stdout, stderr = await run_index_command(command, "search doctor", accepted_exit_codes=(0, 2))
+        if not stdout:
+            raise ValueError(stderr.decode(errors="replace").strip() or "vault search doctor failed")
+        report = stdout.decode().rstrip()
+        return DoctorReport(passed=report.endswith("\nstatus: PASS"), report=report)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    async def vault_search_status() -> IndexStatus:
+        """Inspect persisted index readiness without rebuilding or probing the embedding service."""
+        async with search_lock:
+            return await asyncio.to_thread(read_index_status, vault)
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+    async def vault_search_update(force: bool = False, paths: list[str] | None = None) -> IndexUpdate:
+        """Queue reconciliation, a forced rebuild, or selected paths for the indexing worker."""
+        from lib.vault_index.index_worker import queue_index_update
+
+        await asyncio.to_thread(queue_index_update, vault, force=force, paths=paths)
+        return IndexUpdate(status="queued")
+
+
+def create_server(
+    vault: Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    allowed_hosts: list[str] | None = None,
+) -> FastMCP:
+    """Create a server bound to one existing vault; clients cannot select roots."""
+    vault = vault.expanduser().resolve(strict=True)
+    if not vault.is_dir():
+        raise ValueError("vault must be a directory")
+
+    # NOTE: docs/MCP.md documents transport defaults and tool contracts.
+    server = FastMCP(
+        "obsidian-knowledge",
+        host=host,
+        port=port,
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", f"{host}:*", *(allowed_hosts or [])],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", f"http://{host}:*"],
+        ),
+    )
+    file_lock = threading.Lock()
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+    async def vault_papercut(description: str, repository: str = "") -> dict[str, str]:
+        """Append workflow friction to an owner/repo log or the global log."""
+        from lib.vault_index.papercuts import record_papercut
+
+        record = await asyncio.to_thread(
+            run_vault_mutation,
+            file_lock,
+            partial(record_papercut, vault, description, cwd=vault, repository=repository),
+        )
+        return {"path": record.path.relative_to(vault).as_posix(), "status": "logged"}
+
+    async def vault_read(path: str) -> str:
+        """Read UTF-8 text from a vault-relative file. Paths cannot escape the vault."""
+        content = await asyncio.to_thread(read_vault_file, vault, Path(path))
+        return content.decode("utf-8")
+
+    async def vault_write(
+        path: str, content: str, replace: bool = False, encoding: Literal["utf-8", "base64"] = "utf-8"
+    ) -> dict[str, str]:
+        """Write UTF-8 text or base64-encoded bytes atomically; existing files require replace=true."""
+        data = base64.b64decode(content, validate=True) if encoding == "base64" else content.encode("utf-8")
+        target = await asyncio.to_thread(
+            run_vault_mutation,
+            file_lock,
+            partial(write_vault_file, vault, Path(path), data, replace=replace),
+        )
+        return {
+            "path": target.relative_to(vault).as_posix(),
+            "status": "wrote and verified",
+            "index": await refresh_index(vault, [target.relative_to(vault).as_posix()]),
+        }
+
+    server.add_tool(vault_read, annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    server.add_tool(vault_write, annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
+    async def vault_patch(
+        path: str,
+        old_str: Annotated[str, Field(min_length=1)],
+        new_str: str,
+        expected_sha256: ExpectedDigest | None = None,
+    ) -> dict[str, str]:
+        """Replace exactly one text match, preserving other bytes; optionally require the original SHA-256."""
+        target = await asyncio.to_thread(
+            run_vault_mutation,
+            file_lock,
+            partial(patch_vault_file, vault, Path(path), old_str, new_str, expected_sha256=expected_sha256),
+        )
+        return {
+            "path": target.relative_to(vault).as_posix(),
+            "status": "patched and verified",
+            "index": await refresh_index(vault, [target.relative_to(vault).as_posix()]),
+        }
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    async def vault_managed_read(path: str) -> str:
+        """Read a visible, unprotected file without following symlinks."""
+        return await vault_read(restricted_vault_path(vault, path))
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
+    async def vault_managed_write(path: str, content: str, replace: bool = False) -> dict[str, str]:
+        """Write an unprotected Markdown file in the vault's configured managed zones."""
+        relative = restricted_vault_path(vault, path)
+        target = Path(relative)
+        if target.suffix != ".md" or target.name in {"AGENTS.md", "CLAUDE.md"}:
+            raise ValueError("managed writes require an unprotected Markdown path")
+        preferences = load_preferences(vault / ".claude/obsidian-knowledge.yaml")
+        ManagedWritePolicy.model_validate(preferences.root).check(target)
+        return await vault_write(relative, content, replace)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    async def vault_list(
+        path: str = "",
+        recursive: bool = False,
+        depth: Annotated[int, Field(ge=1, le=10)] = 3,
+        pattern: str | None = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> ListingReport:
+        """List visible vault entries in sorted depth-first order; offset pages through matching entries."""
+        return await asyncio.to_thread(
+            list_vault_files,
+            vault,
+            Path(path),
+            recursive=recursive,
+            depth=depth,
+            pattern=pattern,
+            limit=limit,
+            offset=offset,
+        )
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def download_file(path: str) -> Annotated[CallToolResult, DownloadMetadata]:
+        """Deliver original file bytes as an embedded MCP resource, up to 6 MiB. Client handles saving."""
+        relative_path = Path(path)
+        content = await asyncio.to_thread(read_vault_file, vault, relative_path, max_bytes=MAX_DOWNLOAD_BYTES)
+        mime_type = mimetypes.guess_type(relative_path.name)[0] or "application/octet-stream"
+        metadata = DownloadMetadata(
+            filename=relative_path.name,
+            mime_type=mime_type,
+            size_bytes=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+        )
+        return CallToolResult(
+            structuredContent=metadata.model_dump(),
+            content=[
+                EmbeddedResource(
+                    type="resource",
+                    resource=BlobResourceContents(
+                        uri=AnyUrl(f"obsidian-vault:///{quote(relative_path.as_posix(), safe='/')}"),
+                        mimeType=mime_type,
+                        blob=base64.b64encode(content).decode("ascii"),
+                    ),
+                )
+            ],
+        )
+
+    _register_search_tools(server, vault)
+    register_native_tools(server, vault, file_lock, partial(refresh_index, vault))
+    register_garden_tools(server, vault, file_lock)
+    register_garden_native_tools(server, vault, file_lock)
+    return server
+
+
+def create_http_app(
+    vault: Path, *, host: str = "127.0.0.1", port: int = 8000, allowed_hosts: list[str] | None = None
+) -> Starlette:
+    """Create the query service; indexing belongs to the separate worker."""
+    return create_server(vault, host=host, port=port, allowed_hosts=allowed_hosts).streamable_http_app()
+
+
+def main() -> None:
+    """Run the private HTTP listener."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vault", type=Path)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=positive_int, default=8000)
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Additional trusted Host header, e.g. vault-server:*",
+    )
+    args = parser.parse_args()
+    if args.port > 65535:
+        parser.error("port must be between 1 and 65535")
+    app = create_http_app(
+        resolve_vault(args.vault), host=args.host, port=args.port, allowed_hosts=args.allowed_host
+    )
+    token = os.environ.get("OBSIDIAN_KNOWLEDGE_MCP_TOKEN")
+    if token:
+        app.add_middleware(BearerAuth, token=token)
+    uvicorn.run(app, host=args.host, port=args.port)
